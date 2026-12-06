@@ -632,3 +632,83 @@ describe('the group contracts of requests linked under a base', () => {
     ]);
   });
 });
+
+describe('a CommonJS barrel that gives a forwarded name a value as well', () => {
+  // The value is recorded for the walk of a constant, which ends at it. The
+  // walk of a wrapper reads the barrel as `main` does and follows the forward.
+  const run = async (barrel: string) => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-fetch-url-base-barrel-'));
+    try {
+      const sources: Record<string, string> = {
+        'server/index.js': [
+          `const express = require('express');`,
+          'const app = express();',
+          `app.get('/wrapper-real', (req, res) => res.json({ ok: true }));`,
+          `app.get('/api/users', (req, res) => res.json({ users: [] }));`,
+          'module.exports = app;',
+          '',
+        ].join('\n'),
+        'web/http.js':
+          "function real(url) {\n  return fetch(url).then((res) => res.json());\n}\nmodule.exports = { get: real, API: '/api' };\n",
+        'web/index.js': barrel,
+        'web/use.js': [
+          `const { get, API } = require('./index');`,
+          `module.exports.run = () => get('/wrapper-real');`,
+          'module.exports.users = () => fetch(`${API}/users`);',
+          '',
+        ].join('\n'),
+      };
+      for (const [file, source] of Object.entries(sources)) {
+        await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
+        await fs.writeFile(path.join(repo, file), source);
+      }
+      const result = await runPipelineFromRepo(repo, () => {}, {});
+      const routes: string[] = [];
+      result.graph.forEachRelationship((rel) => {
+        if (rel.type !== 'FETCHES') return;
+        if (result.graph.getNode(rel.sourceId)?.properties.filePath !== 'web/use.js') return;
+        routes.push(String(result.graph.getNode(rel.targetId)?.properties.name));
+      });
+      return routes.sort();
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  };
+
+  it.each([
+    {
+      label: 'the placeholder a compiler writes first',
+      barrel: `exports.get = void 0;\nconst http_1 = require('./http');\nexports.get = http_1.get;\n`,
+    },
+    {
+      label: 'a member of the required module',
+      barrel: `const http_1 = require('./http');\nexports.get = http_1.get;\n`,
+    },
+    {
+      label: 'undefined before the binding',
+      barrel: `const { get } = require('./http');\nexports.get = undefined;\nexports.get = get;\n`,
+    },
+    {
+      label: 'a string after the binding',
+      barrel: `const { get } = require('./http');\nexports.get = get;\nexports.get = '/late';\n`,
+    },
+  ])(
+    'links a wrapper call through $label',
+    async ({ barrel }) => {
+      expect(await run(barrel)).toEqual(['/wrapper-real']);
+    },
+    120_000,
+  );
+
+  it('reads no base through a placeholder and a member of the required module', async () => {
+    const barrel = [
+      'exports.API = exports.get = void 0;',
+      `const http_1 = require('./http');`,
+      'exports.get = http_1.get;',
+      'exports.API = http_1.API;',
+      '',
+    ].join('\n');
+    // The wrapper is followed; `${API}/users` keeps the URL as written, which no route serves.
+    expect(await run(barrel)).toEqual(['/wrapper-real']);
+  }, 120_000);
+});

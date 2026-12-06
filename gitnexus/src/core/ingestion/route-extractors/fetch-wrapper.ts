@@ -84,6 +84,13 @@ export interface FetchWrapperReexport {
    * the name; a constant is not, since its value is the one the module ends with.
    */
   loose?: true;
+  /**
+   * Set on a local export that holds no binding: a value a CommonJS assignment
+   * gives, a default value, a namespace. The walk of a constant ends at it. No
+   * wrapper stands behind it, so the walk of a wrapper passes it and follows
+   * the forwards of the name, as it does in a module that has no such record.
+   */
+  valueOnly?: true;
 }
 export interface FetchWrapperContext {
   bindings: LexicalBindings;
@@ -1501,9 +1508,12 @@ export function createFetchWrapperContext(
         const record = exportRecord(id, exportedName);
         if (record) result.push(record);
       }
-    for (const { name } of exportedBasePaths()) result.push({ filePath, exportedName: name });
-    for (const name of commonJsValueNames) result.push({ filePath, exportedName: name });
-    for (const name of opaqueExports) result.push({ filePath, exportedName: name });
+    for (const { name } of exportedBasePaths())
+      result.push({ filePath, exportedName: name, valueOnly: true });
+    for (const name of commonJsValueNames)
+      result.push({ filePath, exportedName: name, valueOnly: true });
+    for (const name of opaqueExports)
+      result.push({ filePath, exportedName: name, valueOnly: true });
     return result;
   };
   return {
@@ -1538,7 +1548,8 @@ export function createFetchWrapperContext(
         const key = from
           ? `${exportedName}\0${from.specifier}\0${from.importedName}`
           : `${exportedName}\0`;
-        if (!records.has(key) || !record.loose) records.set(key, record);
+        // A local export of a binding stands for the value-only record of its name.
+        if (!records.has(key) || (!record.loose && !record.valueOnly)) records.set(key, record);
       }
       return [...records.values()];
     },

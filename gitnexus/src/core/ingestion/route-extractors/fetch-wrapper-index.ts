@@ -328,16 +328,31 @@ export function resolveFetchWrapperTargets(
     for (const name of declaration.exportedNames)
       exported.set(`${declaration.filePath}\0${name}`, `${declaration.filePath}\0#${index}`);
   });
-  const named = new Map<string, FetchWrapperReexport[]>();
+  // The named exports each walk reads: an export that holds a value alone ends
+  // the walk of a constant, and is no export at all to the walk of a wrapper,
+  // which reads a module as it did before such exports were recorded.
+  const namedByWalk = [
+    new Map<string, FetchWrapperReexport[]>(),
+    new Map<string, FetchWrapperReexport[]>(),
+  ];
   const stars = new Map<string, FetchWrapperReexport[]>();
-  for (const reexport of reexports) {
-    const [index, key] =
-      reexport.exportedName === '*'
-        ? [stars, reexport.filePath]
-        : [named, `${reexport.filePath}\0${reexport.exportedName}`];
-    const bucket = index.get(key);
+  const addTo = (
+    into: Map<string, FetchWrapperReexport[]>,
+    key: string,
+    reexport: FetchWrapperReexport,
+  ) => {
+    const bucket = into.get(key);
     if (bucket) bucket.push(reexport);
-    else index.set(key, [reexport]);
+    else into.set(key, [reexport]);
+  };
+  for (const reexport of reexports) {
+    if (reexport.exportedName === '*') {
+      addTo(stars, reexport.filePath, reexport);
+      continue;
+    }
+    const key = `${reexport.filePath}\0${reexport.exportedName}`;
+    addTo(namedByWalk[1], key, reexport);
+    if (!reexport.valueOnly) addTo(namedByWalk[0], key, reexport);
   }
   // Follow a barrel to the module declaring the export. Local and named exports
   // shadow `export *`; star exports never carry `default`, and conflicting star
@@ -368,6 +383,7 @@ export function resolveFetchWrapperTargets(
   // exhaust the call stack. One walk shares `seen` across all of its branches.
   const exporter = (startFile: string, startName: string): CalleeTarget | undefined => {
     const resolvedExports = resolvedByWalk[strict ? 1 : 0];
+    const named = namedByWalk[strict ? 1 : 0];
     const seen = new Set<string>();
     const open = (filePath: string, name: string): ExportStep => {
       const key = `${filePath}\0${name}`;

@@ -1503,7 +1503,11 @@ for (const [name, grammar, provider, filePath] of grammars) {
       const { context: ctx } = context(`export default process.env.API_URL || '/api';`);
       expect(ctx.urlConstants()).toEqual([{ filePath, exportedNames: ['default'], path: '/api' }]);
       // A barrel that forwards the default export stops at this module.
-      expect(ctx.reexports()).toContainEqual({ filePath, exportedName: 'default' });
+      expect(ctx.reexports()).toContainEqual({
+        filePath,
+        exportedName: 'default',
+        valueOnly: true,
+      });
     });
 
     it.each([
@@ -1634,12 +1638,15 @@ for (const [name, grammar, provider, filePath] of grammars) {
       expect(
         constants.map((constant) => `${constant.exportedNames.join(',')} ${constant.path}`).sort(),
       ).toEqual(expected);
-      // Each is a local export, where the walk of a barrel ends.
+      // Each is a local export, where the walk of a barrel ends: a binding of
+      // the file, or a value alone, which ends the walk of a constant only.
       for (const constant of constants)
-        for (const exportedName of constant.exportedNames)
-          expect(ctx.reexports().filter((entry) => entry.exportedName === exportedName)).toEqual([
-            { filePath, exportedName },
-          ]);
+        for (const exportedName of constant.exportedNames) {
+          const records = ctx.reexports().filter((entry) => entry.exportedName === exportedName);
+          expect(records).toHaveLength(1);
+          expect(records[0]).toMatchObject({ filePath, exportedName });
+          expect(records[0].from).toBeUndefined();
+        }
     });
 
     it.each([
@@ -1916,7 +1923,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
       // The value assigned last is a local export, where the walk ends.
       expect(records('exports.API = API;\nmodule.exports.API = fallback();')).toEqual([
         ...loose,
-        { filePath, exportedName: 'API' },
+        { filePath, exportedName: 'API', valueOnly: true },
       ]);
       expect(records('exports.API = API;\nregister(module);')).toEqual(loose);
       expect(records('exports.API = API;\neval(code);')).toEqual(loose);
