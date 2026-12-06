@@ -51,7 +51,11 @@ export interface NestGlobalPrefix {
 
 /** One `NestFactory.create(RootModule)` call and what its file proves about the application. */
 export interface NestApplicationFacts {
-  readonly root: NestBaseRef;
+  /**
+   * The root module. Absent when the call names no class the file can follow:
+   * the application may then serve any controller of the project.
+   */
+  readonly root?: NestBaseRef;
   /**
    * The prefix every route of the application is served under. Absent when the
    * file sets none, or sets one this module cannot vouch for; either way the
@@ -184,7 +188,7 @@ function applications(
   files: readonly NestFile[],
   resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
 ) {
-  const out: { filePath: string; root: NestBaseRef; mount: Mount }[] = [];
+  const out: { filePath: string; root: NestBaseRef | undefined; mount: Mount }[] = [];
   for (const { filePath, facts } of files) {
     for (const application of facts.applications ?? []) {
       const escapes = application.handedTo?.some(
@@ -228,7 +232,11 @@ function reach(root: ResolvedNestClass, lookup: NestClassResolver) {
   return { controllers, routed };
 }
 
-/** The mounts of each controller, one per application that serves it. */
+/**
+ * The mounts of each controller, one per application that serves it, and
+ * whether the project has an application whose controllers are not known: one
+ * created without a root module this module can follow.
+ */
 function mountsByController(
   files: readonly NestFile[],
   lookup: NestClassResolver,
@@ -237,9 +245,13 @@ function mountsByController(
   const mounts = new Map<NestClassFacts, Mount[]>();
   // Applications of one repository often share a root module; walk it once.
   const reached = new Map<NestClassFacts, ReturnType<typeof reach>>();
+  let unread = false;
   for (const application of applications(files, resolveImportTargets)) {
     const root = lookup.follow(application.filePath, application.root);
-    if (root === undefined) continue;
+    if (root === undefined) {
+      unread = true;
+      continue;
+    }
     let graph = reached.get(root.facts);
     if (!graph) {
       graph = reach(root, lookup);
@@ -252,7 +264,7 @@ function mountsByController(
       else mounts.set(controller, [mount]);
     }
   }
-  return mounts;
+  return { mounts, unread };
 }
 
 /**
@@ -301,7 +313,7 @@ export function resolveNestGlobalPrefixes(
   resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
   isNestRoute: (route: ExtractedDecoratorRoute) => boolean,
 ): ((route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]) | undefined {
-  const mounts = mountsByController(files, lookup, resolveImportTargets);
+  const { mounts, unread } = mountsByController(files, lookup, resolveImportTargets);
   if (mounts.size === 0) return undefined;
   const controllers = indexControllers(files);
   const signature = (cls: NestClassFacts) => JSON.stringify(mounts.get(cls) ?? []);
@@ -317,6 +329,8 @@ export function resolveNestGlobalPrefixes(
       const first = signature(sharing[0]);
       if (sharing.some((cls) => signature(cls) !== first)) return [route];
     }
-    return mounted(route, served);
+    // An application whose controllers are not known may serve this one too,
+    // at the URL it already has: that URL stays beside the ones proved.
+    return mounted(route, unread ? [...served, null] : served);
   };
 }

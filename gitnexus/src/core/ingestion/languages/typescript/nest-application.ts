@@ -233,6 +233,8 @@ function calleeRoot(callee: Node | null): Node | undefined {
 interface ApplicationUse {
   /** `setGlobalPrefix()` calls made on the binding itself. */
   readonly prefixCalls: Node[];
+  /** Reads of `init` or `listen` off the binding: either one registers the routes. */
+  readonly starts: Node[];
   /** Specifiers of the imported callees the binding was passed to. */
   readonly handedTo: Set<string>;
   /** A use that can change the prefix, or the version segment, out of this file's sight. */
@@ -240,6 +242,8 @@ interface ApplicationUse {
 }
 
 const PREFIX_AFFECTING = new Set(['setGlobalPrefix', 'enableVersioning']);
+/** The methods that initialize an application: its routes are registered by then. */
+const STARTING = new Set(['init', 'listen']);
 
 /** The callee of a call or of a `new` expression. */
 function calleeOf(call: Node | null): Node | null {
@@ -251,6 +255,7 @@ function calleeOf(call: Node | null): Node | null {
 /** A member read off the binding, `app.x`, called or not. */
 function recordMember(access: Node, use: ApplicationUse): void {
   const member = access.childForFieldName('property')?.text ?? '';
+  if (STARTING.has(member)) use.starts.push(access);
   if (!PREFIX_AFFECTING.has(member)) return;
   const call = access.parent;
   const called =
@@ -318,7 +323,7 @@ function boundPrefix(
   const binding = bindings.bindingId(name);
   if (binding === undefined || bindings.ambiguous(binding)) return {};
 
-  const use: ApplicationUse = { prefixCalls: [], handedTo: new Set(), opaque: false };
+  const use: ApplicationUse = { prefixCalls: [], starts: [], handedTo: new Set(), opaque: false };
   const references = visibilityRoot(declarator).descendantsOfType([
     'identifier',
     'shorthand_property_identifier',
@@ -335,6 +340,10 @@ function boundPrefix(
   // above the declaration is not a reference to the binding, so it is below.
   const statement = call.parent;
   if (statement?.type !== 'expression_statement' || statement.parent?.id !== block.id) return {};
+  // Nest registers the routes when the application is initialized: a prefix
+  // set after `init()` or `listen()` changes no URL. One written above the
+  // call may have run by then, wherever it stands.
+  if (use.starts.some((start) => start.startIndex < call.startIndex)) return {};
   const globalPrefix = literalPrefix(call, scope);
   if (!globalPrefix) return {};
   return { globalPrefix, ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}) };
@@ -362,8 +371,52 @@ function initialized(awaited: Node | undefined): Node | undefined {
 }
 
 /**
+ * Whether a callee is `NestFactory.create`, or `core.NestFactory.create` off a
+ * name the file binds at module level. A namespace import is no named import,
+ * so the second form is taken on the name alone, and its application is
+ * recorded without a prefix.
+ */
+function factoryOf(
+  callee: Node | null,
+  scope: NestFileScope,
+  atModule: (identifier: Node) => boolean,
+): 'named' | 'qualified' | undefined {
+  if (callee?.type !== 'member_expression') return undefined;
+  if (callee.childForFieldName('property')?.text !== 'create') return undefined;
+  const factory = callee.childForFieldName('object');
+  if (factory?.type === 'identifier') {
+    const named = isExport(scope, factory, NEST_CORE, 'NestFactory') && atModule(factory);
+    return named ? 'named' : undefined;
+  }
+  if (factory?.type !== 'member_expression') return undefined;
+  const owner = factory.childForFieldName('object');
+  const qualified =
+    factory.childForFieldName('property')?.text === 'NestFactory' &&
+    owner?.type === 'identifier' &&
+    atModule(owner);
+  return qualified ? 'qualified' : undefined;
+}
+
+/** The root module a `create()` call names, when it is a class the file names at module level. */
+function rootOf(
+  call: Node,
+  scope: NestFileScope,
+  atModule: (identifier: Node) => boolean,
+): NestBaseRef | undefined {
+  const args = call.childForFieldName('arguments');
+  const rootModule = args ? parts(args)[0] : undefined;
+  if (rootModule?.type !== 'identifier' || !atModule(rootModule)) return undefined;
+  return scope.classRef(rootModule.text);
+}
+
+/**
  * The `NestFactory.create(RootModule)` calls of a file. `createMicroservice()`
  * and `createApplicationContext()` build no HTTP application and are not read.
+ *
+ * A call whose root module is not a class the file names at module level (a
+ * parameter, a call such as `AppModule.forRoot()`, an alias, a dynamic import)
+ * is recorded without a root: the application exists, and which controllers
+ * it serves is not known.
  */
 export function extractNestApplications(
   root: Node,
@@ -375,17 +428,14 @@ export function extractNestApplications(
   const out: NestApplicationFacts[] = [];
   for (const call of root.descendantsOfType('call_expression')) {
     const { callee, awaited } = awaitedCall(call);
-    if (callee?.type !== 'member_expression') continue;
-    if (callee.childForFieldName('property')?.text !== 'create') continue;
-    const factory = callee.childForFieldName('object');
-    if (!factory || !isExport(scope, factory, NEST_CORE, 'NestFactory') || !atModule(factory))
+    const factory = factoryOf(callee, scope, atModule);
+    if (!factory) continue;
+    const ref = rootOf(call, scope, atModule);
+    if (!ref) {
+      out.push({});
       continue;
-    const args = call.childForFieldName('arguments');
-    const rootModule = args ? parts(args)[0] : undefined;
-    if (rootModule?.type !== 'identifier' || !atModule(rootModule)) continue;
-    const ref = scope.classRef(rootModule.text);
-    if (!ref) continue;
-    const declarator = initialized(awaited);
+    }
+    const declarator = factory === 'named' ? initialized(awaited) : undefined;
     out.push({
       root: ref,
       ...(declarator ? boundPrefix(declarator, scope, bindings, atModule) : {}),

@@ -597,6 +597,79 @@ describe('NestJS global prefix', () => {
       ).toEqual(['GET /api/cats']);
     });
 
+    it.each([
+      [
+        'a parameter',
+        `async function start(root, port) {
+           const app = await NestFactory.create(root);
+           await app.listen(port);
+         }
+         start(SharedModule, 3001);`,
+      ],
+      [
+        'a call',
+        `async function start() {
+           const app = await NestFactory.create(SharedModule.forRoot());
+           await app.listen(3001);
+         }
+         start();`,
+      ],
+      [
+        'an alias',
+        `const Root = SharedModule;
+         async function start() {
+           const app = await NestFactory.create(Root);
+           await app.listen(3001);
+         }
+         start();`,
+      ],
+      [
+        'a dynamic import',
+        `async function start() {
+           const { SharedModule } = await import('./shared.module');
+           const app = await NestFactory.create(SharedModule);
+           await app.listen(3001);
+         }
+         start();`,
+      ],
+      [
+        'a package',
+        `async function start() {
+           const app = await NestFactory.create(PackagedModule);
+           await app.listen(3001);
+         }
+         start();`,
+      ],
+      [
+        'the factory of a namespace import',
+        `async function start() {
+           const app = await core.NestFactory.create(SharedModule);
+           await app.listen(3001);
+         }
+         start();`,
+      ],
+    ])(
+      'keeps the URL a controller has beside the prefix when another application takes its root from %s',
+      (_label, second) => {
+        // Which controllers the second application serves is not known, and it
+        // sets no prefix: the route it may serve at /cats must not be lost.
+        expect(
+          served(
+            shared({
+              'admin.ts': sharing('Admin', `app.setGlobalPrefix('admin');`),
+              'second.ts': `
+                import { NestFactory } from '@nestjs/core';
+                import * as core from '@nestjs/core';
+                import { PackagedModule } from '@acme/admin';
+                import { SharedModule } from './shared.module';
+                ${second}
+              `,
+            }),
+          ),
+        ).toEqual(['GET /admin/cats', 'GET /cats']);
+      },
+    );
+
     it('leaves a controller no root module reaches where it is', () => {
       expect(
         served(
@@ -904,6 +977,28 @@ describe('NestJS global prefix', () => {
         'a root module that is a call',
         `const app = await NestFactory.create(AppModule.forRoot());
          app.setGlobalPrefix('api');`,
+      ],
+      // Nest registers the routes at init(): a prefix set later moves none.
+      // NestJS 12.5.0 answers 200 on /cats and 404 on /api/cats in both orders.
+      [
+        'a call after the application is initialized',
+        `const app = await NestFactory.create(AppModule);
+         await app.init();
+         app.setGlobalPrefix('api');
+         await app.listen(3000);`,
+      ],
+      [
+        'a call after the application listens',
+        `const app = await NestFactory.create(AppModule);
+         await app.listen(3000);
+         app.setGlobalPrefix('api');`,
+      ],
+      [
+        'a call below a function that listens',
+        `const app = await NestFactory.create(AppModule);
+         const start = () => app.listen(3000);
+         app.setGlobalPrefix('api');
+         await start();`,
       ],
     ])('for %s', (_label, body) => {
       const main = bootstrap(
